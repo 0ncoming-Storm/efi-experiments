@@ -1,0 +1,230 @@
+[
+  {
+    "file": "src/hideo.c",
+    "arguments": [
+      "/usr/bin/clang",
+      "-target",
+      "x86_64-unknown-windows",
+      "-Iuefi",
+      "-ffreestanding",
+      "-fshort-wchar",
+      "-mno-red-zone",
+      "-Wall",
+      "-O3",
+      "src/hideo.c",
+      "-o",
+      "main.efi"
+    ],
+    "directory": "/home/storm/Documents/efi-experimetns",
+    "output": "main.efi"
+  },
+  {
+    "file": "src/main.c",
+    "arguments": [
+      "/usr/bin/clang",
+      "-target",
+      "x86_64-unknown-windows",
+      "-Iuefi",
+      "-ffreestanding",
+      "-fshort-wchar",
+      "-mno-red-zone",
+      "-Wall",
+      "-O3",
+      "src/main.c",
+      "-o",
+      "main.efi"
+    ],
+    "directory": "/home/storm/Documents/efi-experimetns",
+    "output": "main.efi"
+  },
+  {
+    "file": "src/math_utils.c",
+    "arguments": [
+      "/usr/bin/clang",
+      "-target",
+      "x86_64-unknown-windows",
+      "-Iuefi",
+      "-ffreestanding",
+      "-fshort-wchar",
+      "-mno-red-zone",
+      "-Wall",
+      "-O3",
+      "src/math_utils.c",
+      "-o",
+      "main.efi"
+    ],
+    "directory": "/home/storm/Documents/efi-experimetns",
+    "output": "main.efi"
+  },
+  {
+    "file": "uefi/crt_x86_64.c",
+    "arguments": [
+      "/usr/bin/clang",
+      "-target",
+      "x86_64-unknown-windows",
+      "-Iuefi",
+      "-ffreestanding",
+      "-fshort-wchar",
+      "-mno-red-zone",
+      "-Wall",
+      "-O3",
+      "uefi/crt_x86_64.c",
+      "-o",
+      "main.efi"
+    ],
+    "directory": "/home/storm/Documents/efi-experimetns",
+    "output": "main.efi"
+  },
+  {
+    "file": "uefi/dirent.c",
+    "arguments": [
+      "/usr/bin/clang",
+      "-target",
+      "x86_64-unknown-windows",
+      "-Iuefi",
+      "-ffreestanding",
+      "-fshort-wchar",
+      "-mno-red-zone",
+      "-Wall",
+      "-O3",
+      "uefi/dirent.c",
+      "-o",
+      "main.efi"
+    ],
+    "directory": "/home/storm/Documents/efi-experimetns",
+    "output": "main.efi"
+  },
+  {
+    "file": "uefi/qsort.c",
+    "arguments": [
+      "/usr/bin/clang",
+      "-target",
+      "x86_64-unknown-windows",
+      "-Iuefi",
+      "-ffreestanding",
+      "-fshort-wchar",
+      "-mno-red-zone",
+      "-Wall",
+      "-O3",
+      "uefi/qsort.c",
+      "-o",
+      "main.efi"
+    ],
+    "directory": "/home/storm/Documents/efi-experimetns",
+    "output": "main.efi"
+  },
+  {
+    "file": "uefi/stat.c",
+    "arguments": [
+      "/usr/bin/clang",
+      "-target",
+      "x86_64-unknown-windows",
+      "-Iuefi",
+      "-ffreestanding",
+      "-fshort-wchar",
+      "-mno-red-zone",
+      "-Wall",
+      "-O3",
+      "uefi/stat.c",
+      "-o",
+      "main.efi"
+    ],
+    "directory": "/home/storm/Documents/efi-experimetns",
+    "output": "main.efi"
+  },
+  {
+    "file": "uefi/stdio.c",
+    "arguments": [
+      "/usr/bin/clang",
+      "-target",
+      "x86_64-unknown-windows",
+      "-Iuefi",
+      "-ffreestanding",
+      "-fshort-wchar",
+      "-mno-red-zone",
+      "-Wall",
+      "-O3",
+      "uefi/stdio.c",
+      "-o",
+      "main.efi"
+    ],
+    "directory": "/home/storm/Documents/efi-experimetns",
+    "output": "main.efi"
+  },
+  {
+    "file": "uefi/stdlib.c",
+    "arguments": [
+      "/usr/bin/clang",
+      "-target",
+      "x86_64-unknown-windows",
+      "-Iuefi",
+      "-ffreestanding",
+      "-fshort-wchar",
+      "-mno-red-zone",
+      "-Wall",
+      "-O3",
+      "uefi/stdlib.c",
+      "-o",
+      "main.efi"
+    ],
+    "directory": "/home/storm/Documents/efi-experimetns",
+    "output": "main.efi"
+  },
+  {
+    "file": "uefi/string.c",
+    "arguments": [
+      "/usr/bin/clang",
+      "-target",
+      "x86_64-unknown-windows",
+      "-Iuefi",
+      "-ffreestanding",
+      "-fshort-wchar",
+      "-mno-red-zone",
+      "-Wall",
+      "-O3",
+      "uefi/string.c",
+      "-o",
+      "main.efi"
+    ],
+    "directory": "/home/storm/Documents/efi-experimetns",
+    "output": "main.efi"
+  },
+  {
+    "file": "uefi/time.c",
+    "arguments": [
+      "/usr/bin/clang",
+      "-target",
+      "x86_64-unknown-windows",
+      "-Iuefi",
+      "-ffreestanding",
+      "-fshort-wchar",
+      "-mno-red-zone",
+      "-Wall",
+      "-O3",
+      "uefi/time.c",
+      "-o",
+      "main.efi"
+    ],
+    "directory": "/home/storm/Documents/efi-experimetns",
+    "output": "main.efi"
+  },
+  {
+    "file": "uefi/unistd.c",
+    "arguments": [
+      "/usr/bin/clang",
+      "-target",
+      "x86_64-unknown-windows",
+      "-Iuefi",
+      "-ffreestanding",
+      "-fshort-wchar",
+      "-mno-red-zone",
+      "-Wall",
+      "-O3",
+      "uefi/unistd.c",
+      "-o",
+      "main.efi"
+    ],
+    "directory": "/home/storm/Documents/efi-experimetns",
+    "output": "main.efi"
+  }
+]

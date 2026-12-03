@@ -1,0 +1,223 @@
+
+#include "uefi.h"
+
+int main(int argc, char **argv) {
+  (void)argc;
+  (void)argv;
+  ST->ConOut->ClearScreen(ST->ConOut);
+
+  // 1. Locate the GOP instance driver
+  efi_guid_t gop_guid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
+  efi_gop_t *gop = NULL;
+  efi_status_t status = BS->LocateProtocol(&gop_guid, NULL, (void **)&gop);
+
+  if (status != EFI_SUCCESS || !gop) {
+    printf("Error: Could not locate Graphics Output Protocol (GOP)!\n");
+    while (1) {
+      __asm__ __volatile__("hlt");
+    }
+    return 0;
+  }
+
+  // 2. SWITCH TO MODE 5 (or any target mode index you found)
+  // This changes the screen resolution instantly
+  gop->SetMode(
+      gop, 5); // If this throws an error, change to lowercase: gop->set_mode
+
+  // 3. Setup the 32-bit pixel buffer pointer
+  uint32_t *pixel_buffer = (uint32_t *)gop->Mode->FrameBufferBase;
+
+  // Get our stride (pixels per line including hidden hardware padding)
+  uint32_t stride = gop->Mode->Information->PixelsPerScanLine;
+
+  // ==========================================
+  // EXAMPLES OF SETTING PIXELS
+  // ==========================================
+
+  // Example A: Turn the absolute top-left pixel (0, 0) white
+  pixel_buffer[0] = 0x00FFFFFF;
+
+  // Example B: Draw a small solid white square right in the center
+  uint32_t screen_width = gop->Mode->Information->HorizontalResolution;
+  uint32_t screen_height = gop->Mode->Information->VerticalResolution;
+
+  uint32_t center_x = screen_width / 2;
+  uint32_t center_y = screen_height / 2;
+
+  /*
+  // Nested loops to draw a 50x50 box pixel by pixel
+  for (uint32_t y = center_y - 25; y < center_y + 25; y++) {
+    for (uint32_t x = center_x - 25; x < center_x + 25; x++) {
+
+      // The Core Formula: index = (y * stride) + x
+      uint32_t pixel_index = (y * stride) + x;
+
+      // Set the color to White (0x00FFFFFF)
+      pixel_buffer[pixel_index] = 0x00FFFFFF;
+    }
+  }
+*/
+  // Keep execution alive so you can see the shapes on screen
+  while (1) {
+    __asm__ __volatile__("hlt");
+  }
+  return 0;
+}
+
+
+
+
+
+
+
+#include "uefi.h"
+
+int main(int argc, char **argv) {
+  (void)argc;
+  (void)argv;
+  st->conout->clearscreen(st->conout);
+
+  printf("====================================================\n");
+  printf("         uefi graphics detailed info dumper         \n");
+  printf("====================================================\n\n");
+
+  // 1. define the global unique identifier (guid) for gop
+  // posix-uefi defines the standard guid variable name for you:
+  // efi_graphics_output_protocol_guid
+  efi_guid_t gop_guid = efi_graphics_output_protocol_guid;
+  efi_gop_t *gop = null;
+
+  // 2. locate the gop instance driver
+  efi_status_t status = bs->locateprotocol(&gop_guid, null, (void **)&gop);
+  if (status != efi_success || !gop) {
+    printf("error: could not locate graphics output protocol (gop)!\n");
+    while (1) {
+      __asm__ __volatile__("hlt");
+    }
+    return 0;
+  }
+
+  // 3. print current active mode info
+  printf("current mode overview:\n");
+  printf("  active mode index:       %d\n", (int)gop->mode->mode);
+  printf("  current resolution:      %d x %d\n",
+         (int)gop->mode->information->horizontalresolution,
+         (int)gop->mode->information->verticalresolution);
+  printf("  pixels per scanline:     %d\n",
+         (int)gop->mode->information->pixelsperscanline);
+  printf("  frame buffer address:    0x%p\n",
+         (void *)gop->mode->framebufferbase);
+  printf("  frame buffer size:       %d mb\n\n",
+         (int)(gop->mode->framebuffersize / (1024 * 1024)));
+
+  // 4. query and print all available resolution modes
+  printf("all supported hardware modes:\n");
+  uint32_t total_modes = gop->mode->maxmode;
+
+  for (uint32_t i = 0; i < total_modes; i++) {
+    efi_gop_mode_info_t *info = null;
+    uintn_t size_of_info = 0;
+
+    // use lowercase 'query_mode' per library layout guidelines
+    status = gop->QueryMode(gop, i, &size_of_info, &info);
+
+    if (status == efi_success && info) {
+      printf("  mode #%02d:  %d x %d  (scanline: %d pixels)", (int)i,
+             (int)info->horizontalresolution, (int)info->verticalresolution,
+             (int)info->pixelsperscanline);
+
+      // highlight if this is the mode currently active on the monitor
+      if (i == gop->mode->mode) {
+        printf("  <-- currently active");
+      }
+      printf("\n");
+    } else {
+      printf("  mode #%02d:  [query failed]\n", (int)i);
+    }
+  }
+
+  printf("\n====================================================\n");
+  printf("examine the list to choose your target resolution mode.\n");
+
+  while (1) {
+    __asm__ __volatile__("hlt");
+  }
+  return 0;
+}
+
+
+
+
+#include "uefi.h"
+#include <stdint.h>
+
+// ====================================================
+// GLOBAL GRAPHICS ENGINE VARIABLES
+// ====================================================
+uint32_t *pixel_buffer = NULL;
+uint32_t screen_stride = 0;
+uint32_t screen_width = 0;
+uint32_t screen_height = 0;
+
+// ====================================================
+// FUNCTIONS
+// ====================================================
+
+// Initializes display mode 4 and queries everything internally into globals
+uint32_t *init_display() {
+  efi_guid_t gop_guid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
+  efi_gop_t *gop = NULL;
+  efi_status_t status = BS->LocateProtocol(&gop_guid, NULL, (void **)&gop);
+
+  if (status != EFI_SUCCESS || !gop) {
+    printf("Error: Could not locate Graphics Output Protocol (GOP)!\n");
+    while (1) {
+      __asm__ __volatile__("hlt");
+    }
+  }
+
+  // Set to Mode 4
+  gop->SetMode(gop, 4);
+
+  // Directly query and assign properties straight from the GOP structure
+  screen_stride = gop->Mode->Information->PixelsPerScanLine;
+  screen_width = gop->Mode->Information->HorizontalResolution;
+  screen_height = gop->Mode->Information->VerticalResolution;
+
+  // Save and return the raw 32-bit pixel pointer
+  pixel_buffer = (uint32_t *)gop->Mode->FrameBufferBase;
+  return pixel_buffer;
+}
+
+void set_canvas_colour(uint32_t colour) {
+  for (uint32_t y = 0; y < screen_height; y++) {
+    for (uint32_t x = 0; x < screen_width; x++) {
+
+      // Core pixel offset calculation: index = (y * stride) + x
+      uint32_t pixel_index = (y * screen_stride) + x;
+
+      // Turn pixel pure white (0x00FFFFFF)
+      pixel_buffer[pixel_index] = colour;
+    }
+  }
+}
+
+int main(int argc, char **argv) {
+  (void)argc;
+  (void)argv;
+  ST->ConOut->ClearScreen(ST->ConOut);
+
+  // Call the function - it queries and sets up all globals internally
+  init_display();
+
+  // ====================================================
+  // DRAW A WHITE CANVAS (Using our newly queried globals)
+  // ====================================================
+  // set_canvas_colour(0x00FFFFFF);
+  // Execution trap to view your clean white drawing board
+  while (1) {
+    __asm__ __volatile__("hlt");
+  }
+  return 0;
+}
+

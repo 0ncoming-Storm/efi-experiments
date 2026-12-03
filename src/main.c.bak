@@ -1,0 +1,529 @@
+#include "uefi.h"
+
+// ====================================================
+// GLOBAL VARIABLES
+// ====================================================
+
+// Fix for the Windows/UEFI freestanding floating-point linker requirement
+int _fltused = 1;
+
+uint32_t *pixel_buffer = NULL;
+uint32_t *back_buffer = NULL;
+uint32_t screen_stride = 0;
+uint32_t screen_width = 0;
+uint32_t screen_height = 0;
+
+int32_t cursor_x = 0;
+int32_t cursor_y = 0;
+#define CURSOR_CENTER_OFFSET 4
+
+char command_buffer[64];
+int command_len = 0;
+
+int is_drawing_mode = 0;
+
+int32_t start_x = -1;
+int32_t start_y = -1;
+
+typedef struct {
+  int32_t x0;
+  int32_t y0;
+  int32_t x1;
+  int32_t y1;
+} vector_line_t;
+
+#define MAX_LINES 2048
+vector_line_t line_storage[MAX_LINES];
+int line_count = 0;
+
+typedef struct {
+  uint32_t width;
+  uint32_t height;
+  uint32_t *data;
+} efi_bitmap_t;
+
+// ====================================================
+// GRAPHICS ENGINE
+// ====================================================
+
+uint32_t *init_display() {
+  efi_guid_t gop_guid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
+  efi_gop_t *gop = NULL;
+  efi_status_t status = BS->LocateProtocol(&gop_guid, NULL, (void **)&gop);
+
+  gop->SetMode(gop, 4);
+
+  if (status != EFI_SUCCESS || !gop) {
+    printf("Error: Could not locate Graphics Output Protocol (GOP)!\n");
+    while (1) {
+      __asm__ __volatile__("hlt");
+    }
+  }
+
+  screen_stride = gop->Mode->Information->PixelsPerScanLine;
+  screen_width = gop->Mode->Information->HorizontalResolution;
+  screen_height = gop->Mode->Information->VerticalResolution;
+  cursor_x = screen_width / 2;
+  cursor_y = screen_height / 2;
+
+  uintn_t buffer_size = screen_height * screen_stride * sizeof(uint32_t);
+
+  back_buffer = (uint32_t *)malloc(buffer_size);
+  pixel_buffer = (uint32_t *)gop->Mode->FrameBufferBase;
+
+  return pixel_buffer;
+}
+
+void fast_buffer_flip() {
+  uintn_t total_bytes = screen_height * screen_stride * sizeof(uint32_t);
+  uintn_t qwords = total_bytes / 8;
+
+  uint32_t *dst = pixel_buffer;
+  uint32_t *src = back_buffer;
+
+  __asm__ __volatile__("rep movsq\n\t"
+                       : "+D"(dst), "+S"(src), "+c"(qwords)
+                       :
+                       : "memory");
+}
+
+uint32_t random_colour() {
+  uint32_t random_raw_bytes = (uint32_t)rand();
+  return random_raw_bytes & 0x00FFFFFF;
+}
+
+void set_canvas_color(uint32_t color) {
+  for (uint32_t y = 0; y < screen_height; y++) {
+    for (uint32_t x = 0; x < screen_width; x++) {
+      uint32_t pixel_index = (y * screen_stride) + x;
+      back_buffer[pixel_index] = color;
+    }
+  }
+}
+
+void draw_bitmap(uint32_t start_x, uint32_t start_y, efi_bitmap_t *bmp) {
+  for (uint32_t y = 0; y < bmp->height; y++) {
+    for (uint32_t x = 0; x < bmp->width; x++) {
+      int32_t screen_x = start_x + x;
+      int32_t screen_y = start_y + y;
+
+      if (screen_x >= 0 && screen_x < (int32_t)screen_width && screen_y >= 0 &&
+          screen_y < (int32_t)screen_height) {
+
+        uint32_t pixel_index_id = bmp->data[(y * bmp->width) + x];
+
+        if (pixel_index_id != 0) {
+          uint32_t final_pixel_color = 0x00000000;
+
+          if (pixel_index_id == 1) {
+            final_pixel_color = 0x00000000;
+          } else if (pixel_index_id == 2) {
+            final_pixel_color = is_drawing_mode ? 0x00FF0000 : 0x00FFFFFF;
+          }
+
+          uint32_t screen_index = (screen_y * screen_stride) + screen_x;
+          back_buffer[screen_index] = final_pixel_color;
+        }
+      }
+    }
+  }
+}
+
+static inline int32_t manual_abs(int32_t v) { return (v < 0) ? -v : v; }
+
+void line_draw(vector_line_t *line, uint32_t color) {
+  int32_t x0 = line->x0;
+  int32_t y0 = line->y0;
+  int32_t x1 = line->x1;
+  int32_t y1 = line->y1;
+
+  int32_t dx = manual_abs(x1 - x0);
+  int32_t dy = manual_abs(y1 - y0);
+
+  int32_t sx = (x0 < x1) ? 1 : -1;
+  int32_t sy = (y0 < y1) ? 1 : -1;
+
+  int32_t err = dx - dy;
+
+  while (1) {
+    if (x0 >= 0 && x0 < (int32_t)screen_width && y0 >= 0 &&
+        y0 < (int32_t)screen_height) {
+      uint32_t pixel_index = (y0 * screen_stride) + x0;
+      back_buffer[pixel_index] = color;
+    }
+
+    if (x0 == x1 && y0 == y1)
+      break;
+
+    int32_t e2 = 2 * err;
+
+    if (e2 > -dy) {
+      err -= dy;
+      x0 += sx;
+    }
+    if (e2 < dx) {
+      err += dx;
+      y0 += sy;
+    }
+  }
+}
+//=====================================================
+// TRIGANOMETRIC FUNSTIONS
+//=====================================================
+#define PI 3.1415926535f
+
+// Custom Sine Function using Taylor Series
+float my_sinf(float x) {
+  // 1. Range Reduction: Bring the angle inside the -2PI to 2PI window
+  // Replace the while loops in my_sinf and my_cosf with this:
+  float two_pi = 2.0f * PI;
+
+  // Direct reduction using truncation:
+  x = x - (two_pi * (int)(x / two_pi));
+
+  // Ensure negative numbers wrap cleanly into the [0, 2*PI] window
+  if (x < 0.0f) {
+    x += two_pi;
+  }
+
+  // 2. Compute the expansion terms dynamically
+  float term = x; // First term is x
+  float sum = x;  // Initial sum
+  float x_squared = x * x;
+
+  for (int i = 1; i <= 8; i++) {
+    // This math shortcut calculates the next factorial and power simultaneously
+    term *= -x_squared / ((2 * i) * (2 * i + 1));
+    sum += term;
+  }
+  return sum;
+}
+
+// Custom Cosine Function using Taylor Series
+float my_cosf(float x) {
+  // Replace the while loops in my_sinf and my_cosf with this:
+  float two_pi = 2.0f * PI;
+
+  // Direct reduction using truncation:
+  x = x - (two_pi * (int)(x / two_pi));
+
+  // Ensure negative numbers wrap cleanly into the [0, 2*PI] window
+  if (x < 0.0f) {
+    x += two_pi;
+  }
+  float term = 1.0f; // First term is 1
+  float sum = 1.0f;  // Initial sum
+  float x_squared = x * x;
+
+  for (int i = 1; i <= 8; i++) {
+    term *= -x_squared / ((2 * i - 1) * (2 * i));
+    sum += term;
+  }
+  return sum;
+}
+
+// ====================================================
+// INPUT HANDLING
+// ====================================================
+
+void execute_movement_command(int number, char direction) {
+  switch (direction) {
+  case 'w':
+    cursor_y -= number;
+    break;
+  case 's':
+    cursor_y += number;
+    break;
+  case 'a':
+    cursor_x -= number;
+    break;
+  case 'd':
+    cursor_x += number;
+    break;
+  default:
+    return;
+  }
+
+  if (cursor_x < 0)
+    cursor_x = 0;
+  if (cursor_x >= (int32_t)screen_width)
+    cursor_x = (int32_t)screen_width - 1;
+
+  if (cursor_y < 0)
+    cursor_y = 0;
+  if (cursor_y >= (int32_t)screen_height)
+    cursor_y = (int32_t)screen_height - 1;
+}
+
+void execute_space_action(void) {
+  if (!is_drawing_mode) {
+    start_x = cursor_x + CURSOR_CENTER_OFFSET;
+    start_y = cursor_y + CURSOR_CENTER_OFFSET;
+    is_drawing_mode = 1;
+  } else {
+    int32_t end_x = cursor_x + CURSOR_CENTER_OFFSET;
+    int32_t end_y = cursor_y + CURSOR_CENTER_OFFSET;
+
+    if (line_count < MAX_LINES) {
+      line_storage[line_count].x0 = start_x;
+      line_storage[line_count].y0 = start_y;
+      line_storage[line_count].x1 = end_x;
+      line_storage[line_count].y1 = end_y;
+      line_count++;
+    }
+
+    start_x = -1;
+    start_y = -1;
+    is_drawing_mode = 0;
+  }
+}
+
+void parse_user_command(const char *input_buffer) {
+  if (input_buffer[0] == ' ' && input_buffer[1] == '\0') {
+    execute_space_action();
+    return;
+  }
+
+  int extracted_number = 0;
+  int i = 0;
+
+  while (input_buffer[i] >= '0' && input_buffer[i] <= '9') {
+    extracted_number = (extracted_number * 10) + (input_buffer[i] - '0');
+    i++;
+  }
+
+  if (i == 0)
+    return;
+
+  char extracted_char = input_buffer[i];
+
+  if (extracted_char == 'w' || extracted_char == 'a' || extracted_char == 's' ||
+      extracted_char == 'd') {
+    if (input_buffer[i + 1] == '\0') {
+      execute_movement_command(extracted_number, extracted_char);
+    }
+  }
+}
+
+void update_keyboard_input() {
+  int c = getchar_ifany();
+  if (c == 0)
+    return;
+
+  // Spacebar
+  if (c == ' ') {
+    command_buffer[0] = ' ';
+    command_buffer[1] = '\0';
+    command_len = 0;
+    parse_user_command(command_buffer);
+    return;
+  }
+
+  // Enter
+  if (c == '\r' || c == '\n') {
+    if (command_len > 0) {
+      command_buffer[command_len] = '\0';
+      parse_user_command(command_buffer);
+      command_len = 0;
+    }
+    return;
+  }
+
+  // Backspace
+  if (c == '\b') {
+    if (command_len > 0) {
+      command_len--;
+      command_buffer[command_len] = '\0';
+    }
+    return;
+  }
+
+  // Delete (Clear all lines)
+  if (c == 't') {
+    line_count = 0;
+    return;
+  }
+
+  // Standard letters and digits
+  if (command_len < (int)sizeof(command_buffer) - 1) {
+    if ((c >= '0' && c <= '9') || c == 'w' || c == 'a' || c == 's' ||
+        c == 'd') {
+      command_buffer[command_len] = (char)c;
+      command_len++;
+    }
+  }
+}
+
+//=====================================================
+// FUNCTIONS FOR DRAWING FUN STUFF
+//=====================================================
+
+void draw_fractal_tree(int32_t x, int32_t y, float angle, float length,
+                       int depth) {
+  if (depth == 0)
+    return; // Stop drawing when the branches get too small
+
+  // Calculate where this branch ends using basic trigonometry
+  int32_t x_end = x + (int32_t)(my_cosf(angle) * length);
+  int32_t y_end = y - (int32_t)(my_sinf(angle) *
+                                length); // Subtract because screen Y goes down
+
+  // Draw the current branch using your existing line drawer
+  vector_line_t branch = {.x0 = x, .y0 = y, .x1 = x_end, .y1 = y_end};
+  line_draw(&branch, 0x0000FF00); // Green branches!
+
+  // Recursively draw two smaller branches (left and right)
+  // Reduce length by 30% (multiply by 0.7) and decrease depth
+  draw_fractal_tree(x_end, y_end, angle - 0.4, length * 0.7,
+                    depth - 1); // Right branch
+  draw_fractal_tree(x_end, y_end, angle + 0.4, length * 0.7,
+                    depth - 1); // Left branch
+}
+
+//====================================================
+// CUBE
+//====================================================
+
+typedef struct {
+  int32_t x;
+  int32_t y;
+} int2d_t;
+
+// The 8 corners of a cube (Width, Height, and Depth of 100 units)
+typedef struct {
+  float x, y, z;
+} point3d_t;
+
+point3d_t cube_vertices[8] = {{-50, -50, -50}, {50, -50, -50}, {50, 50, -50},
+                              {-50, 50, -50},  {-50, -50, 50}, {50, -50, 50},
+                              {50, 50, 50},    {-50, 50, 50}};
+
+// The 12 lines (edges) that connect the 8 vertices
+typedef struct {
+  int v0, v1;
+} edge_t;
+
+edge_t cube_edges[12] = {
+    {0, 1}, {1, 2}, {2, 3}, {3, 0}, // Back face
+    {4, 5}, {5, 6}, {6, 7}, {7, 4}, // Front face
+    {0, 4}, {1, 5}, {2, 6}, {3, 7}  // Connecting edges
+};
+
+void draw_spinning_cube(float angle_x, float angle_y) {
+  int2d_t projected_points[8]; // Temporary array to hold 2D screen coordinates
+
+  float cos_x = my_cosf(angle_x);
+  float sin_x = my_sinf(angle_x);
+  float cos_y = my_cosf(angle_y);
+  float sin_y = my_sinf(angle_y);
+
+  // 1. Rotate and Project all 8 vertices
+  for (int i = 0; i < 8; i++) {
+    float x = cube_vertices[i].x;
+    float y = cube_vertices[i].y;
+    float z = cube_vertices[i].z;
+
+    // Rotate around Y-axis
+    float x1 = x * cos_y - z * sin_y;
+    float z1 = x * sin_y + z * cos_y;
+
+    // Rotate around X-axis
+    float y2 = y * cos_x - z1 * sin_x;
+    float z2 = y * sin_x + z1 * cos_x;
+
+    // Translate the object away from the camera so Z is never 0
+    float distance = 200.0f;
+    float final_z = z2 + distance;
+
+    // Perspective Projection: Divide X and Y by Z, then scale up
+    float focal_length = 300.0f; // Acts like a camera zoom
+    projected_points[i].x =
+        (int32_t)((x1 * focal_length) / final_z) + (screen_width / 2);
+    projected_points[i].y =
+        (int32_t)((y2 * focal_length) / final_z) + (screen_height / 2);
+  }
+
+  // 2. Draw the 12 connecting edges using your existing line_draw
+  for (int i = 0; i < 12; i++) {
+    int v0 = cube_edges[i].v0;
+    int v1 = cube_edges[i].v1;
+
+    vector_line_t line = {.x0 = projected_points[v0].x,
+                          .y0 = projected_points[v0].y,
+                          .x1 = projected_points[v1].x,
+                          .y1 = projected_points[v1].y};
+    line_draw(&line, 0x00000000); // Draw wireframe in black
+  }
+}
+
+// ====================================================
+// MAIN ENTRY
+// ====================================================
+
+int main(int argc, char **argv) {
+  (void)argc;
+  (void)argv;
+  gBS->SetWatchdogTimer(0, 0, 0, NULL);
+
+  efi_time_t now;
+  if (RT->GetTime(&now, NULL) == EFI_SUCCESS) {
+    srand(now.Nanosecond);
+  }
+  ST->ConOut->ClearScreen(ST->ConOut);
+
+  init_display();
+  uint32_t canvas_color = 0x00FFFFFF;
+  set_canvas_color(canvas_color);
+  fast_buffer_flip();
+
+// Sprite definitions
+#define T 0 // Transparent
+#define O 1 // Outline color
+#define F 2 // Fill color
+
+  uint32_t cursor_indices[8 * 8] = {
+      T, T, O, O, O, O, T, T, T, T, O, F, F, O, T, T, O, O, O, F, F, O,
+      O, O, O, F, F, F, F, F, F, O, O, F, F, F, F, F, F, O, O, O, O, F,
+      F, O, O, O, T, T, O, F, F, O, T, T, T, T, O, O, O, O, T, T};
+
+#undef T
+#undef O
+#undef F
+
+  efi_bitmap_t my_cursor = {.width = 8, .height = 8, .data = cursor_indices};
+  // 1. Initialize the timer outside the loop
+  float timer = 0.1f;
+  const float speed = 0.02f; // Controls how fast the animation pulses
+
+  while (1) {
+    update_keyboard_input();
+    set_canvas_color(canvas_color);
+
+    // 2. The sine function oscillates between -1 and 1 as timer grows
+    draw_fractal_tree(screen_width / 2, screen_height - 50,
+                      PI / 2 + my_sinf(timer) * 0.1, 120.0, 10);
+
+    draw_spinning_cube(timer, timer * 1.5);
+
+    for (int i = 0; i < line_count; i++) {
+      line_draw(&line_storage[i], 0x00000000);
+    }
+
+    if (is_drawing_mode) {
+      vector_line_t preview_line = {.x0 = start_x,
+                                    .y0 = start_y,
+                                    .x1 = cursor_x + CURSOR_CENTER_OFFSET,
+                                    .y1 = cursor_y + CURSOR_CENTER_OFFSET};
+      line_draw(&preview_line, 0x00FF0000);
+    }
+
+    draw_bitmap(cursor_x, cursor_y, &my_cursor);
+    fast_buffer_flip();
+
+    // 3. Increment the timer on every frame iteration
+    timer += speed;
+
+    BS->Stall(10000); // 10ms sleep
+  }
+  return 0;
+}

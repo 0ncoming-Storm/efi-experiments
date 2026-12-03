@@ -1,0 +1,657 @@
+#include "uefi.h"
+
+// ====================================================
+// GLOBAL VARIABLES & ENGINE STATES
+// ====================================================
+
+int _fltused = 1;
+
+uint32_t *pixel_buffer = NULL;
+uint32_t *back_buffer = NULL;
+uint32_t screen_stride = 0;
+uint32_t screen_width = 0;
+uint32_t screen_height = 0;
+
+int32_t cursor_x = 0;
+int32_t cursor_y = 0;
+#define CURSOR_CENTER_OFFSET 4
+
+typedef enum {
+  STATE_MENU,
+  STATE_DRAW,
+  STATE_TREE,
+  STATE_CUBE,
+  STATE_STARS,
+  STATE_WAVES,
+  STATE_SPIRAL
+} app_state_t;
+
+app_state_t current_state = STATE_MENU;
+
+int is_drawing_mode = 0;
+int current_tool = 0; // 0 = Line, 1 = Circle
+int32_t start_x = -1;
+int32_t start_y = -1;
+
+#define MAX_SHAPES 2048
+
+typedef struct {
+  int32_t x0, y0, x1, y1;
+} vector_line_t;
+vector_line_t line_storage[MAX_SHAPES];
+int line_count = 0;
+
+typedef struct {
+  int32_t x, y, r;
+} vector_circle_t;
+vector_circle_t circle_storage[MAX_SHAPES];
+int circle_count = 0;
+
+typedef struct {
+  uint32_t width;
+  uint32_t height;
+  uint32_t *data;
+} efi_bitmap_t;
+
+#define MAX_STARS 300
+typedef struct {
+  float x, y, z;
+} star_t;
+star_t stars[MAX_STARS];
+
+// ====================================================
+// MATH & UTILS
+// ====================================================
+#define PI 3.1415926535f
+
+float my_sinf(float x) {
+  float two_pi = 2.0f * PI;
+  x = x - (two_pi * (int)(x / two_pi));
+  if (x < 0.0f)
+    x += two_pi;
+
+  float term = x;
+  float sum = x;
+  float x_squared = x * x;
+
+  for (int i = 1; i <= 8; i++) {
+    term *= -x_squared / ((2 * i) * (2 * i + 1));
+    sum += term;
+  }
+  return sum;
+}
+
+float my_cosf(float x) {
+  float two_pi = 2.0f * PI;
+  x = x - (two_pi * (int)(x / two_pi));
+  if (x < 0.0f)
+    x += two_pi;
+
+  float term = 1.0f;
+  float sum = 1.0f;
+  float x_squared = x * x;
+
+  for (int i = 1; i <= 8; i++) {
+    term *= -x_squared / ((2 * i - 1) * (2 * i));
+    sum += term;
+  }
+  return sum;
+}
+
+static inline int32_t manual_abs(int32_t v) { return (v < 0) ? -v : v; }
+
+float random_float() { return (float)(rand() % 1000) / 1000.0f; }
+
+// ====================================================
+// GRAPHICS ENGINE CORE
+// ====================================================
+
+uint32_t *init_display() {
+  efi_guid_t gop_guid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
+  efi_gop_t *gop = NULL;
+  efi_status_t status = BS->LocateProtocol(&gop_guid, NULL, (void **)&gop);
+
+  gop->SetMode(gop, 4);
+
+  if (status != EFI_SUCCESS || !gop) {
+    printf("Error: Could not locate Graphics Output Protocol!\n");
+    while (1)
+      __asm__ __volatile__("hlt");
+  }
+
+  screen_stride = gop->Mode->Information->PixelsPerScanLine;
+  screen_width = gop->Mode->Information->HorizontalResolution;
+  screen_height = gop->Mode->Information->VerticalResolution;
+  // cursor_x = screen_width / 2;
+  // cursor_y = screen_height / 2;
+
+  uintn_t buffer_size = screen_height * screen_stride * sizeof(uint32_t);
+  back_buffer = (uint32_t *)malloc(buffer_size);
+  pixel_buffer = (uint32_t *)gop->Mode->FrameBufferBase;
+
+  return pixel_buffer;
+}
+
+void fast_buffer_flip() {
+  uintn_t total_bytes = screen_height * screen_stride * sizeof(uint32_t);
+  uintn_t qwords = total_bytes / 8;
+  uint32_t *dst = pixel_buffer;
+  uint32_t *src = back_buffer;
+
+  __asm__ __volatile__("rep movsq\n\t"
+                       : "+D"(dst), "+S"(src), "+c"(qwords)
+                       :
+                       : "memory");
+}
+
+void set_canvas_color(uint32_t color) {
+  for (uint32_t y = 0; y < screen_height; y++) {
+    for (uint32_t x = 0; x < screen_width; x++) {
+      back_buffer[(y * screen_stride) + x] = color;
+    }
+  }
+}
+
+void draw_pixel(int32_t x, int32_t y, uint32_t color) {
+  if (x >= 0 && x < (int32_t)screen_width && y >= 0 &&
+      y < (int32_t)screen_height) {
+    back_buffer[(y * screen_stride) + x] = color;
+  }
+}
+
+void draw_bitmap(uint32_t start_x, uint32_t start_y, efi_bitmap_t *bmp) {
+  for (uint32_t y = 0; y < bmp->height; y++) {
+    for (uint32_t x = 0; x < bmp->width; x++) {
+      uint32_t pixel_index_id = bmp->data[(y * bmp->width) + x];
+      if (pixel_index_id != 0) {
+        uint32_t color = (pixel_index_id == 2)
+                             ? (is_drawing_mode ? 0x00FF0000 : 0x00FFFFFF)
+                             : 0x00000000;
+        if (current_state != STATE_STARS && current_state != STATE_CUBE &&
+            current_state != STATE_SPIRAL && pixel_index_id == 2 &&
+            !is_drawing_mode) {
+          color = 0x00000000;
+        }
+        draw_pixel(start_x + x, start_y + y, color);
+      }
+    }
+  }
+}
+
+// ====================================================
+// SHAPE DRAWING (LINES & CIRCLES)
+// ====================================================
+
+void line_draw(vector_line_t *line, uint32_t color) {
+  int32_t x0 = line->x0, y0 = line->y0, x1 = line->x1, y1 = line->y1;
+  int32_t dx = manual_abs(x1 - x0), dy = manual_abs(y1 - y0);
+  int32_t sx = (x0 < x1) ? 1 : -1, sy = (y0 < y1) ? 1 : -1;
+  int32_t err = dx - dy;
+
+  while (1) {
+    draw_pixel(x0, y0, color);
+    if (x0 == x1 && y0 == y1)
+      break;
+    int32_t e2 = 2 * err;
+    if (e2 > -dy) {
+      err -= dy;
+      x0 += sx;
+    }
+    if (e2 < dx) {
+      err += dx;
+      y0 += sy;
+    }
+  }
+}
+
+void circle_draw(vector_circle_t *circ, uint32_t color) {
+  int32_t x = 0;
+  int32_t y = circ->r;
+  int32_t d = 3 - 2 * circ->r;
+
+  while (y >= x) {
+    draw_pixel(circ->x + x, circ->y + y, color);
+    draw_pixel(circ->x - x, circ->y + y, color);
+    draw_pixel(circ->x + x, circ->y - y, color);
+    draw_pixel(circ->x - x, circ->y - y, color);
+    draw_pixel(circ->x + y, circ->y + x, color);
+    draw_pixel(circ->x - y, circ->y + x, color);
+    draw_pixel(circ->x + y, circ->y - x, color);
+    draw_pixel(circ->x - y, circ->y - x, color);
+
+    x++;
+    if (d > 0) {
+      y--;
+      d = d + 4 * (x - y) + 10;
+    } else {
+      d = d + 4 * x + 6;
+    }
+  }
+}
+
+// ====================================================
+// INPUT HANDLING
+// ====================================================
+
+void execute_action(int tool_id) {
+  if (!is_drawing_mode) {
+    start_x = cursor_x + CURSOR_CENTER_OFFSET;
+    start_y = cursor_y + CURSOR_CENTER_OFFSET;
+    current_tool = tool_id;
+    is_drawing_mode = 1;
+  } else {
+    int32_t end_x = cursor_x + CURSOR_CENTER_OFFSET;
+    int32_t end_y = cursor_y + CURSOR_CENTER_OFFSET;
+
+    if (current_tool == 0 && line_count < MAX_SHAPES) {
+      line_storage[line_count].x0 = start_x;
+      line_storage[line_count].y0 = start_y;
+      line_storage[line_count].x1 = end_x;
+      line_storage[line_count].y1 = end_y;
+      line_count++;
+    } else if (current_tool == 1 && circle_count < MAX_SHAPES) {
+      int32_t dx = end_x - start_x;
+      int32_t dy = end_y - start_y;
+      int32_t radius = manual_abs(dx) + manual_abs(dy) / 2;
+
+      circle_storage[circle_count].x = start_x;
+      circle_storage[circle_count].y = start_y;
+      circle_storage[circle_count].r = radius;
+      circle_count++;
+    }
+
+    start_x = -1;
+    start_y = -1;
+    is_drawing_mode = 0;
+  }
+}
+
+void update_keyboard_input() {
+  int c = getchar_ifany();
+  if (c == 0)
+    return;
+
+  if (c == 'm') {
+    current_state = STATE_MENU;
+    is_drawing_mode = 0;
+    return;
+  }
+
+  if (current_state == STATE_MENU) {
+    if (c == '1') {
+      current_state = STATE_DRAW;
+      line_count = 0;
+      circle_count = 0;
+    }
+    if (c == '2')
+      current_state = STATE_TREE;
+    if (c == '3')
+      current_state = STATE_CUBE;
+    if (c == '4') {
+      current_state = STATE_STARS;
+      for (int i = 0; i < MAX_STARS; i++) {
+        stars[i].x = (random_float() - 0.5f) * 2000.0f;
+        stars[i].y = (random_float() - 0.5f) * 2000.0f;
+        stars[i].z = random_float() * 1000.0f;
+      }
+    }
+    if (c == '5')
+      current_state = STATE_WAVES;
+    if (c == '6')
+      current_state = STATE_SPIRAL;
+    return;
+  }
+
+  if (c == 'w')
+    cursor_y -= 15;
+  if (c == 's')
+    cursor_y += 15;
+  if (c == 'a')
+    cursor_x -= 15;
+  if (c == 'd')
+    cursor_x += 15;
+
+  if (cursor_x < 0)
+    cursor_x = 0;
+  if (cursor_x >= (int32_t)screen_width)
+    cursor_x = screen_width - 1;
+  if (cursor_y < 0)
+    cursor_y = 0;
+  if (cursor_y >= (int32_t)screen_height)
+    cursor_y = screen_height - 1;
+
+  if (current_state == STATE_DRAW) {
+    if (c == ' ')
+      execute_action(0);
+    if (c == 'c')
+      execute_action(1);
+    if (c == 't') {
+      line_count = 0;
+      circle_count = 0;
+    }
+  }
+}
+
+// ====================================================
+// 3D GEOMETRY DEFINITIONS & ENGINE
+// ====================================================
+
+typedef struct {
+  int32_t x, y;
+} int2d_t;
+typedef struct {
+  float x, y, z;
+} point3d_t;
+typedef struct {
+  int v0, v1;
+} edge_t;
+
+point3d_t mesh_cube_verts[8] = {
+    {-100, -100, -100}, {100, -100, -100}, {100, 100, -100}, {-100, 100, -100},
+    {-100, -100, 100},  {100, -100, 100},  {100, 100, 100},  {-100, 100, 100}};
+edge_t mesh_cube_edges[12] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6},
+                              {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+
+point3d_t mesh_tetra_verts[4] = {{0.0f, -100.0f, -70.0f},
+                                 {-86.0f, 50.0f, -70.0f},
+                                 {86.0f, 50.0f, -70.0f},
+                                 {0.0f, 0.0f, 80.0f}};
+edge_t mesh_tetra_edges[6] = {{0, 1}, {1, 2}, {2, 0}, {0, 3}, {1, 3}, {2, 3}};
+
+void draw_3d_shape(point3d_t *vertices, int num_vertices, edge_t *edges,
+                   int num_edges, float angle_x, float angle_y,
+                   float screen_pos_x, float screen_pos_y, uint32_t color) {
+  int2d_t projected_points[16];
+  if (num_vertices > 16)
+    return;
+
+  float cos_x = my_cosf(angle_x);
+  float sin_x = my_sinf(angle_x);
+  float cos_y = my_cosf(angle_y);
+  float sin_y = my_sinf(angle_y);
+
+  for (int i = 0; i < num_vertices; i++) {
+    float x = vertices[i].x;
+    float y = vertices[i].y;
+    float z = vertices[i].z;
+
+    float x1 = x * cos_y - z * sin_y;
+    float z1 = x * sin_y + z * cos_y;
+    float y2 = y * cos_x - z1 * sin_x;
+    float z2 = y * sin_x + z1 * cos_x;
+
+    float distance = 400.0f;
+    float final_z = z2 + distance;
+    float focal_length = 500.0f;
+
+    projected_points[i].x =
+        (int32_t)((x1 * focal_length) / final_z) + (int32_t)screen_pos_x;
+    projected_points[i].y =
+        (int32_t)((y2 * focal_length) / final_z) + (int32_t)screen_pos_y;
+  }
+
+  for (int i = 0; i < num_edges; i++) {
+    vector_line_t line = {.x0 = projected_points[edges[i].v0].x,
+                          .y0 = projected_points[edges[i].v0].y,
+                          .x1 = projected_points[edges[i].v1].x,
+                          .y1 = projected_points[edges[i].v1].y};
+    line_draw(&line, color);
+  }
+}
+
+// ====================================================
+// DEMOS & VISUALS
+// ====================================================
+
+void draw_fractal_tree(int32_t x, int32_t y, float angle, float length,
+                       int depth) {
+  if (depth == 0)
+    return;
+  int32_t x_end = x + (int32_t)(my_cosf(angle) * length);
+  int32_t y_end = y - (int32_t)(my_sinf(angle) * length);
+  vector_line_t branch = {.x0 = x, .y0 = y, .x1 = x_end, .y1 = y_end};
+  line_draw(&branch, 0x00000000);
+  draw_fractal_tree(x_end, y_end, angle - 0.4f, length * 0.7f, depth - 1);
+  draw_fractal_tree(x_end, y_end, angle + 0.4f, length * 0.7f, depth - 1);
+}
+
+void draw_starfield(float speed) {
+  for (int i = 0; i < MAX_STARS; i++) {
+    stars[i].z -= speed;
+    if (stars[i].z <= 0.1f) {
+      stars[i].z = 1000.0f;
+      stars[i].x = (random_float() - 0.5f) * 2000.0f;
+      stars[i].y = (random_float() - 0.5f) * 2000.0f;
+    }
+
+    int32_t sx =
+        (int32_t)((stars[i].x * 500.0f) / stars[i].z) + (screen_width / 2);
+    int32_t sy =
+        (int32_t)((stars[i].y * 500.0f) / stars[i].z) + (screen_height / 2);
+
+    int32_t size = stars[i].z < 300.0f ? 2 : 1;
+    for (int dy = 0; dy < size; dy++) {
+      for (int dx = 0; dx < size; dx++) {
+        draw_pixel(sx + dx, sy + dy, 0x00FFFFFF);
+      }
+    }
+  }
+}
+
+void draw_dynamic_waves(float timer) {
+  int lines = screen_width / 20;
+  for (int i = 0; i < lines; i++) {
+    int32_t x = i * 20;
+    int32_t y = screen_height / 2 +
+                (int32_t)(my_sinf(timer + (float)i * 0.2f) * 150.0f);
+    int32_t y2 = screen_height / 2 +
+                 (int32_t)(my_cosf(timer * 1.5f + (float)i * 0.1f) * 100.0f);
+
+    vector_line_t l1 = {x, y, x, screen_height};
+    line_draw(&l1, 0x00DDAA00); // Aqua/Blueish shade for bars
+
+    vector_circle_t c = {x, y2, 6};
+    circle_draw(&c, 0x000000FF); // Red nodes floating above
+  }
+}
+
+void draw_expanding_spiral(float timer) {
+  int32_t cx = screen_width / 2;
+  int32_t cy = screen_height / 2;
+  for (int i = 0; i < 60; i++) {
+    float angle = timer * 2.0f + (float)i * 0.3f;
+    float radius = (float)i * (5.0f + my_sinf(timer) * 2.0f);
+
+    int32_t x = cx + (int32_t)(my_cosf(angle) * radius);
+    int32_t y = cy + (int32_t)(my_sinf(angle) * radius);
+
+    vector_circle_t c = {x, y, 5 + (i / 4)};
+    circle_draw(&c, 0x0000FF00 + (i * 4)); // Gradient green shift
+  }
+}
+
+void draw_menu_ui(float timer) {
+  int32_t cx = screen_width / 2;
+  int32_t cy = screen_height / 3;
+
+  // Rotating background geometric artifact
+  for (int i = 0; i < 4; i++) {
+    float a = (timer * 0.5f) + (PI / 2.0f) * i;
+    vector_line_t bg = {cx, cy, cx + (int32_t)(my_cosf(a) * 300),
+                        cy + (int32_t)(my_sinf(a) * 300)};
+    line_draw(&bg, 0x00DDDDDD); // Faded grey
+  }
+
+  // Animated Floating Grid Layout
+  int spacing = 120;
+  int start_x = cx - (spacing * 2) - (spacing / 2); // Center 6 items
+
+  for (int i = 0; i < 6; i++) {
+    int32_t item_x = start_x + (i * spacing);
+    int32_t item_y = cy + (int32_t)(my_sinf(timer * 2.0f + i) *
+                                    15.0f); // Independent bobbing
+
+    // Draw Icon Box Frame
+    vector_line_t b1 = {item_x - 30, item_y - 30, item_x + 30, item_y - 30};
+    vector_line_t b2 = {item_x + 30, item_y - 30, item_x + 30, item_y + 30};
+    vector_line_t b3 = {item_x + 30, item_y + 30, item_x - 30, item_y + 30};
+    vector_line_t b4 = {item_x - 30, item_y + 30, item_x - 30, item_y - 30};
+    line_draw(&b1, 0x00000000);
+    line_draw(&b2, 0x00000000);
+    line_draw(&b3, 0x00000000);
+    line_draw(&b4, 0x00000000);
+
+    // Mini-Icons representing each Demo
+    if (i == 0) { // Drawing (Circle/Line)
+      vector_circle_t c = {item_x, item_y, 10};
+      circle_draw(&c, 0x00000000);
+      vector_line_t l = {item_x - 15, item_y - 15, item_x + 15, item_y + 15};
+      line_draw(&l, 0x00000000);
+    } else if (i == 1) { // Tree
+      vector_line_t l1 = {item_x, item_y + 15, item_x, item_y};
+      line_draw(&l1, 0x00000000);
+      vector_line_t l2 = {item_x, item_y, item_x - 10, item_y - 15};
+      line_draw(&l2, 0x00000000);
+      vector_line_t l3 = {item_x, item_y, item_x + 10, item_y - 15};
+      line_draw(&l3, 0x00000000);
+    } else if (i == 2) { // Cube
+      vector_line_t l1 = {item_x - 10, item_y - 10, item_x + 10, item_y - 10};
+      line_draw(&l1, 0x00000000);
+      vector_line_t l2 = {item_x - 15, item_y - 5, item_x + 5, item_y - 5};
+      line_draw(&l2, 0x00000000);
+    } else if (i == 3) { // Stars
+      draw_pixel(item_x, item_y, 0x00000000);
+      draw_pixel(item_x - 10, item_y - 10, 0x00000000);
+      draw_pixel(item_x + 10, item_y + 5, 0x00000000);
+    } else if (i == 4) { // Waves
+      vector_line_t l1 = {item_x - 20, item_y, item_x - 10, item_y - 10};
+      line_draw(&l1, 0x00000000);
+      vector_line_t l2 = {item_x - 10, item_y - 10, item_x + 10, item_y + 10};
+      line_draw(&l2, 0x00000000);
+      vector_line_t l3 = {item_x + 10, item_y + 10, item_x + 20, item_y};
+      line_draw(&l3, 0x00000000);
+    } else if (i == 5) { // Spiral
+      vector_circle_t c1 = {item_x, item_y, 15};
+      circle_draw(&c1, 0x00000000);
+      vector_circle_t c2 = {item_x - 4, item_y - 4, 8};
+      circle_draw(&c2, 0x00000000);
+    }
+  }
+
+  // Dynamic animated Title/Underlines
+  vector_line_t l_under = {cx - 300, cy + 120, cx + 300, cy + 120};
+  line_draw(&l_under, 0x00FF0000);
+
+  int32_t slide = (int32_t)(my_sinf(timer) * 150.0f);
+  vector_line_t l_under2 = {cx - 100 + slide, cy + 125, cx + 100 + slide,
+                            cy + 125};
+  line_draw(&l_under2, 0x000000FF);
+}
+
+// ====================================================
+// MAIN ENTRY
+// ====================================================
+
+int main(int argc, char **argv) {
+  (void)argc;
+  (void)argv;
+  gBS->SetWatchdogTimer(0, 0, 0, NULL);
+
+  efi_time_t now;
+  if (RT->GetTime(&now, NULL) == EFI_SUCCESS)
+    srand(now.Nanosecond);
+  ST->ConOut->ClearScreen(ST->ConOut);
+
+  init_display();
+  fast_buffer_flip();
+
+#define T 0
+#define O 1
+#define F 2
+  uint32_t cursor_indices[8 * 8] = {
+      T, T, O, O, O, O, T, T, T, T, O, F, F, O, T, T, O, O, O, F, F, O,
+      O, O, O, F, F, F, F, F, F, O, O, F, F, F, F, F, F, O, O, O, O, F,
+      F, O, O, O, T, T, O, F, F, O, T, T, T, T, O, O, O, O, T, T};
+#undef T
+#undef O
+#undef F
+  efi_bitmap_t my_cursor = {.width = 8, .height = 8, .data = cursor_indices};
+
+  float timer = 0.1f;
+  const float speed = 0.02f;
+
+  while (1) {
+    update_keyboard_input();
+
+    if (current_state == STATE_STARS || current_state == STATE_CUBE ||
+        current_state == STATE_SPIRAL)
+      set_canvas_color(0x00000000); // Black background
+    else
+      set_canvas_color(0x00FFFFFF); // White background
+
+    switch (current_state) {
+    case STATE_MENU:
+      draw_menu_ui(timer);
+      break;
+
+    case STATE_DRAW:
+      for (int i = 0; i < line_count; i++)
+        line_draw(&line_storage[i], 0x00000000);
+      for (int i = 0; i < circle_count; i++)
+        circle_draw(&circle_storage[i], 0x00000000);
+
+      if (is_drawing_mode) {
+        if (current_tool == 0) {
+          vector_line_t preview = {.x0 = start_x,
+                                   .y0 = start_y,
+                                   .x1 = cursor_x + CURSOR_CENTER_OFFSET,
+                                   .y1 = cursor_y + CURSOR_CENTER_OFFSET};
+          line_draw(&preview, 0x00FF0000);
+        } else if (current_tool == 1) {
+          int32_t dx = (cursor_x + CURSOR_CENTER_OFFSET) - start_x;
+          int32_t dy = (cursor_y + CURSOR_CENTER_OFFSET) - start_y;
+          vector_circle_t preview = {.x = start_x,
+                                     .y = start_y,
+                                     .r = manual_abs(dx) + manual_abs(dy) / 2};
+          circle_draw(&preview, 0x00FF0000);
+        }
+      }
+      break;
+
+    case STATE_TREE:
+      draw_fractal_tree(screen_width / 2, screen_height - 50,
+                        PI / 2 + my_sinf(timer) * 0.1f, 180.0f, 11);
+      break;
+
+    case STATE_CUBE:
+      draw_3d_shape(mesh_cube_verts, 8, mesh_cube_edges, 12, timer,
+                    timer * 1.3f, screen_width / 2, screen_height / 2,
+                    0x0000FFFF);
+      draw_3d_shape(mesh_tetra_verts, 4, mesh_tetra_edges, 6, timer * -1.5f,
+                    timer, screen_width / 4, screen_height / 2, 0x00FF00FF);
+      draw_3d_shape(mesh_tetra_verts, 4, mesh_tetra_edges, 6, timer,
+                    timer * 1.8f, (screen_width * 3) / 4, screen_height / 2,
+                    0x0000FF00);
+      break;
+
+    case STATE_STARS:
+      draw_starfield(15.0f);
+      break;
+
+    case STATE_WAVES:
+      draw_dynamic_waves(timer);
+      break;
+
+    case STATE_SPIRAL:
+      draw_expanding_spiral(timer);
+      break;
+    }
+
+    draw_bitmap(cursor_x, cursor_y, &my_cursor);
+    fast_buffer_flip();
+
+    timer += speed;
+    BS->Stall(10000);
+  }
+  return 0;
+}
